@@ -57,7 +57,7 @@ src_install() {
 	dobin `(find bin -name grafana)`
 
 	insinto "/usr/share/${PN}"
-	doins -r public conf tools plugins-bundled
+	doins -r public conf tools
 
 	newconfd "${FILESDIR}/grafana.confd" "${PN}"
 	newinitd "${FILESDIR}/grafana.initd" "${PN}"
