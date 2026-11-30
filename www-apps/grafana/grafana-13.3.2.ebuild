@@ -57,7 +57,7 @@ src_install() {
 	dobin `(find bin -name grafana)`
 
 	insinto "/usr/share/${PN}"
-	doins -r public conf tools
+	doins -r public conf tools plugins-bundled
 
 	newconfd "${FILESDIR}/grafana.confd" "${PN}"
 	newinitd "${FILESDIR}/grafana.initd" "${PN}"
@@ -75,7 +75,7 @@ src_install() {
 	fperms 0640 /etc/grafana/{grafana.example.ini,ldap.toml}
 }
 
-postinst() {
+pkg_postinst() {
 	elog "${PN} has built-in log rotation. Please see [log.file] section of"
 	elog "/etc/grafana/grafana.ini for related settings."
 	elog
