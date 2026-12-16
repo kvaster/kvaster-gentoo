@@ -63,7 +63,7 @@ SLOT="0"
 
 [[ ${QEMU_DOCS_PREBUILT} == 1 ]] && QEMU_DOC_USEFLAG="doc"
 
-IUSE="+reims-vgpu accessibility +aio alsa bpf bzip2 capstone +curl debug ${QEMU_DOC_USEFLAG}
+IUSE="reims-vgpu accessibility +aio alsa bpf bzip2 capstone +curl debug ${QEMU_DOC_USEFLAG}
 	elfutils +fdt fuse +gnutls gtk infiniband iscsi io-uring
 	jack +jpeg keyutils
 	lzo multipath
@@ -335,7 +335,7 @@ if [[ ${PV} != 9999 ]]; then
 	VERIFY_SIG_OPENPGP_KEY_PATH=/usr/share/openpgp-keys/mdroth.asc
 fi
 CDEPEND="
-	reims-vgpu? ( ~dev-libs/reims-vgpu-0.1.0_p20261210 )
+	reims-vgpu? ( ~dev-libs/reims-vgpu-0.1.0_p20261212 )
 	${ALL_DEPEND//\[static-libs(+)]}
 	${SOFTMMU_TOOLS_DEPEND//\[static-libs(+)]}
 	qemu_softmmu_targets_i386? ( ${X86_FIRMWARE_DEPEND} )
@@ -365,7 +365,7 @@ PATCHES=(
 	"${FILESDIR}"/${PN}-8.1.0-skip-tests.patch
 	"${FILESDIR}"/${PN}-8.1.0-find-sphinx.patch
 	"${FILESDIR}"/${PN}-10.2.2-optionrom-pass-Wl-no-error-rwx-segments.patch
-	"${FILESDIR}"/reims-qemu-11.1.3.patch
+	"${FILESDIR}"/reims-qemu-${PV}.patch
 )
 
 QA_PREBUILT="

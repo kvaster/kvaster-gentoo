@@ -6093,7 +6093,7 @@ index 694bcebb60f..384eec1e285 100644
      vdc->unrealize = virtio_snd_unrealize;
      vdc->get_config = virtio_snd_get_config;
 diff --git a/hw/block/pflash_cfi01.c b/hw/block/pflash_cfi01.c
-index a13b91967ed..18e496845a0 100644
+index 310cb954691..74a73c497a7 100644
 --- a/hw/block/pflash_cfi01.c
 +++ b/hw/block/pflash_cfi01.c
 @@ -85,6 +85,17 @@ struct PFlashCFI01 {
@@ -8560,10 +8560,10 @@ index 00000000000..fb76c9622cf
 +#endif
 diff --git a/hw/display/reims-graphics-pci.c b/hw/display/reims-graphics-pci.c
 new file mode 100644
-index 00000000000..ddaabe54f5a
+index 00000000000..3dd22e7ecf4
 --- /dev/null
 +++ b/hw/display/reims-graphics-pci.c
-@@ -0,0 +1,3402 @@
+@@ -0,0 +1,3680 @@
 +/*
 + * QEMU reims-graphics device, PCI 1234:5247
 + *
@@ -8600,9 +8600,12 @@ index 00000000000..ddaabe54f5a
 + *    private anonymous memory, on Windows a view of a section of the
 + *    library's) that the guest maps write-back: the control
 + *    rings below RVG_GRAPHICS_ALLOCATIONS_OFFSET, the guest's allocations
-+ *    from there. It is one RAM region over the mapping, with no dirty log:
-+ *    the library's window shows the guest's scanout again at each of the
-+ *    display's refreshes while it shows no presented surface.
++ *    from there. It is one RAM region over the mapping. While a display's
++ *    window shows the guest's scanout, the library asks at each of the
++ *    display's refreshes whether the guest wrote it (scanout_written), and
++ *    the device keeps DIRTY_MEMORY_VGA logging on the scanout's BAR for that
++ *    watch alone, so an accelerated desktop, which shows presented surfaces,
++ *    logs nothing ("The scanouts' watch", below).
 + *  - The guest's Shared pool: guest physical addresses with no RAM under
 + *    them, as many as the library takes for the host GPU's memory heaps,
 + *    every heap summed (rvg_graphics_device_pool_range), which the device
@@ -8777,6 +8780,33 @@ index 00000000000..ddaabe54f5a
 +} ReimsGraphicsRoute;
 +
 +/*
++ * A display's watch of its scanout's pages (scanout_written): the span the
++ * library last asked of, set on the display's refresh thread, and what the
++ * watches' BH found in the log since the display's last ask. All
++ * s->watch_lock protected.
++ */
++typedef struct ReimsGraphicsWatch {
++    bool on;         /* a watch runs: a span was asked since its last end */
++    uint32_t bar;    /* RVG_GRAPHICS_PCI_BAR_REGION or _SCANOUTS */
++    uint64_t offset; /* the span, in the BAR */
++    uint64_t length;
++    bool fresh;      /* the span is new since the BH's last look */
++    bool written;    /* the BH found it written, or could not tell */
++} ReimsGraphicsWatch;
++
++/*
++ * A BAR's memory under the scanouts' watch, BQL protected, with what its log
++ * cost since it started, which its stop logs (reims_graphics_watch_log_stop).
++ */
++typedef struct ReimsGraphicsWatchLog {
++    bool on;       /* the memory logs DIRTY_MEMORY_VGA */
++    pcibus_t addr; /* where the guest had it mapped at the BH's last look */
++    int64_t since; /* QEMU_CLOCK_REALTIME ns, at the log's start */
++    uint64_t looks;
++    uint64_t written; /* host pages a look found written in its range */
++} ReimsGraphicsWatchLog;
++
++/*
 + * One of the device's displays, head `index` of QEMU's UI: its console, which
 + * shows what the display shows, read back from the library, and its cursor.
 + */
@@ -8785,6 +8815,7 @@ index 00000000000..ddaabe54f5a
 +    uint32_t index;
 +    QemuConsole *con;
 +    bool read_running; /* s->read_lock protected: a read is in the library */
++    ReimsGraphicsWatch watch; /* s->watch_lock protected */
 +
 +    /* Mutable state (BQL protected) */
 +    QEMUCursor *cursor;     /* the guest's cursor image, or NULL */
@@ -8833,6 +8864,17 @@ index 00000000000..ddaabe54f5a
 +    ThreadPool *pool; /* where the consoles' reads of the displays run */
 +    QemuMutex read_lock;
 +    QemuCond read_ended;
++
++    /*
++     * The displays' watches of their scanouts, asked on their refresh threads
++     * and carried out on the main loop under the BQL (reims_graphics_watch_bh),
++     * which logs a scanout's BAR only while a watch over it runs.
++     */
++    QemuMutex watch_lock;
++    QEMUBH *watch_bh;
++    bool watch_closed; /* watch_lock protected: the teardown ended them */
++    /* BAR 2's memory, then BAR 5's. */
++    ReimsGraphicsWatchLog watch_logs[2];
 +
 +    /* The window's input, queued on its thread and run under the BQL. */
 +    QemuMutex event_lock;
@@ -10390,6 +10432,232 @@ index 00000000000..ddaabe54f5a
 +}
 +
 +/*
++ * The scanouts' watch (scanout_written). While a display's window shows the
++ * guest's scanout, its refresh thread asks at each refresh whether the guest
++ * wrote the scanout since its ask before, and draws it again only on a yes.
++ * The refresh thread holds no BQL and must not wait for it, as the display's
++ * VBLANK follows the ask: the ask takes what the last look at the log found
++ * and schedules the next look on the main loop (reims_graphics_watch_bh), so
++ * a write shows one refresh after the refresh it would show at. The look:
++ * - keeps DIRTY_MEMORY_VGA logging on a BAR's memory only while a watch over
++ *   it runs, so an accelerated desktop, which shows presented surfaces, has
++ *   the accelerator track no page of the device's;
++ * - takes one snapshot of a BAR's log over every display's span there, and
++ *   reads each span from it: a snapshot clears the log over 64 target pages
++ *   around the range it is given, so a snapshot per display would drop its
++ *   neighbours' writes;
++ * - gives the snapshot a range of whole host pages, as HVF re-protects the
++ *   range it clears and asserts on any other, and reads each span over its
++ *   host pages, since HVF sees only the first write to a page after a clear;
++ * - counts a span written where the log may not have held its writes: a new
++ *   span or watch, the log's start, and the BAR's move or mapping, since HVF
++ *   maps a new range writable.
++ */
++
++/*
++ * Stops @mr's log (@log) and says what it cost since its start: how long it
++ * ran, its looks and the host pages they found written in their ranges,
++ * which the looks count as they go, so the stop reads nothing of the log: a
++ * walk of the BAR's bitmap here would run on the main loop, under the BQL,
++ * as the desktop's first presented surface shows, and grow with the BAR. It
++ * states the BAR's page count, which bounds what the log's start costs under
++ * HVF: the start write-protects all of the BAR, and the first write to each
++ * page exits once; after that only the pages a look clears are protected
++ * again, and each page found written there cost one exit more. Under KVM
++ * only the pages a look clears are write-protected, and the guest's next
++ * write to one faults once in the kernel.
++ */
++static void reims_graphics_watch_log_stop(MemoryRegion *mr,
++                                          ReimsGraphicsWatchLog *log,
++                                          uint32_t bar)
++{
++    uint64_t page = qemu_real_host_page_size();
++
++    memory_region_set_log(mr, false, DIRTY_MEMORY_VGA);
++    info_report("%s: BAR %u's dirty log for the scanouts' watch ran %.3f s: "
++                "%" PRIu64 " looks found %" PRIu64 " pages of %" PRIu64
++                " bytes written in their ranges, of the BAR's %" PRIu64,
++                TYPE_REIMS_GRAPHICS_PCI, bar,
++                (qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - log->since) / 1e9,
++                log->looks, log->written, page,
++                memory_region_size(mr) / page);
++    *log = (ReimsGraphicsWatchLog) { .addr = log->addr };
++}
++
++/* Reads the log of BAR 2 (@scanouts false) or 5 into @written. */
++static void reims_graphics_watch_look(ReimsGraphicsPCIState *s, bool scanouts,
++                                      const ReimsGraphicsWatch *spans,
++                                      bool *written)
++{
++    uint32_t bar = scanouts ? RVG_GRAPHICS_PCI_BAR_SCANOUTS
++                            : RVG_GRAPHICS_PCI_BAR_REGION;
++    MemoryRegion *mr = scanouts ? &s->scanouts : &s->region;
++    ReimsGraphicsWatchLog *log = &s->watch_logs[scanouts];
++    uint64_t page = qemu_real_host_page_size();
++    uint64_t size = 0, start = UINT64_MAX, end = 0, first, last;
++    DirtyBitmapSnapshot *snap;
++    bool any = false, moved;
++    pcibus_t addr;
++    uint32_t i;
++
++    /* No memory before realize makes it, and no BAR 5 on some devices. */
++    if (scanouts ? s->scanouts_made : memory_region_size(mr) > 0) {
++        size = QEMU_ALIGN_DOWN(memory_region_size(mr), page);
++    }
++    for (i = 0; i < s->displays; i++) {
++        if (!spans[i].on || spans[i].bar != bar) {
++            continue;
++        }
++        if (spans[i].offset >= size ||
++            spans[i].length > size - spans[i].offset) {
++            written[i] = true; /* no log of ours covers it */
++            continue;
++        }
++        any = true;
++        start = MIN(start, QEMU_ALIGN_DOWN(spans[i].offset, page));
++        end = MAX(end, QEMU_ALIGN_UP(spans[i].offset + spans[i].length, page));
++    }
++    moved = false;
++    if (any && !log->on) {
++        memory_region_set_log(mr, true, DIRTY_MEMORY_VGA);
++        log->on = true;
++        log->since = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++        moved = true;
++    } else if (!any && log->on) {
++        reims_graphics_watch_log_stop(mr, log, bar);
++    }
++    if (!any) {
++        return;
++    }
++    addr = scanouts && !qatomic_read(&s->scanouts_on)
++               ? PCI_BAR_UNMAPPED
++               : pci_get_bar_addr(PCI_DEVICE(s), bar);
++    moved |= addr != log->addr;
++    log->addr = addr;
++    snap = memory_region_snapshot_and_clear_dirty(mr, start, end - start,
++                                                  DIRTY_MEMORY_VGA);
++    log->looks++;
++    for (first = start; first < end; first += page) {
++        log->written += memory_region_snapshot_get_dirty(mr, snap, first, page);
++    }
++    for (i = 0; i < s->displays; i++) {
++        if (!spans[i].on || spans[i].bar != bar || written[i]) {
++            continue;
++        }
++        first = QEMU_ALIGN_DOWN(spans[i].offset, page);
++        last = QEMU_ALIGN_UP(spans[i].offset + spans[i].length, page);
++        written[i] = moved || spans[i].fresh ||
++                     memory_region_snapshot_get_dirty(mr, snap, first,
++                                                      last - first);
++    }
++    g_free(snap);
++}
++
++/* The look at the log the displays' asks schedule, under the BQL. */
++static void reims_graphics_watch_bh(void *opaque)
++{
++    ReimsGraphicsPCIState *s = opaque;
++    ReimsGraphicsWatch spans[RVG_GRAPHICS_DISPLAYS_MAX];
++    bool written[RVG_GRAPHICS_DISPLAYS_MAX] = { false };
++    ReimsGraphicsWatch *watch;
++    uint32_t i;
++
++    assert(bql_locked());
++    WITH_QEMU_LOCK_GUARD(&s->watch_lock) {
++        if (s->watch_closed) {
++            return;
++        }
++        for (i = 0; i < s->displays; i++) {
++            spans[i] = s->heads[i].watch;
++            s->heads[i].watch.fresh = false;
++        }
++    }
++    reims_graphics_watch_look(s, false, spans, written);
++    reims_graphics_watch_look(s, true, spans, written);
++    WITH_QEMU_LOCK_GUARD(&s->watch_lock) {
++        for (i = 0; i < s->displays; i++) {
++            watch = &s->heads[i].watch;
++            /* A span asked since the look is the next look's. */
++            if (written[i] && watch->on && watch->bar == spans[i].bar &&
++                watch->offset == spans[i].offset &&
++                watch->length == spans[i].length) {
++                watch->written = true;
++            }
++        }
++    }
++}
++
++/*
++ * The library's scanout_written, on display @display's refresh thread, the
++ * BQL not held: it answers from the last look and schedules the next.
++ */
++static bool reims_graphics_pci_scanout_written_cb(void *ctx, uint32_t display,
++                                                  uint32_t bar,
++                                                  uint64_t offset,
++                                                  uint64_t length)
++{
++    ReimsGraphicsPCIState *s = ctx;
++    ReimsGraphicsWatch *watch;
++    bool written = true;
++
++    /* The display's VBLANK waits on this call: it never holds the BQL. */
++    assert(!bql_locked());
++    if (display >= s->displays ||
++        (bar != RVG_GRAPHICS_PCI_BAR_REGION &&
++         bar != RVG_GRAPHICS_PCI_BAR_SCANOUTS && length)) {
++        return true;
++    }
++    watch = &s->heads[display].watch;
++    WITH_QEMU_LOCK_GUARD(&s->watch_lock) {
++        if (s->watch_closed) {
++            return true;
++        }
++        if (!length) {
++            *watch = (ReimsGraphicsWatch) { .on = false };
++        } else if (!watch->on || watch->bar != bar ||
++                   watch->offset != offset || watch->length != length) {
++            *watch = (ReimsGraphicsWatch) {
++                .on = true,
++                .bar = bar,
++                .offset = offset,
++                .length = length,
++                .fresh = true,
++            };
++        } else {
++            written = watch->written;
++            watch->written = false;
++        }
++        /* Under the lock: the teardown's close schedules no look past it. */
++        qemu_bh_schedule(s->watch_bh);
++    }
++    return written;
++}
++
++/*
++ * The teardown's part, under the BQL, before the device's release: every
++ * watch ends, and the BARs' memory logs no more.
++ */
++static void reims_graphics_watch_close(ReimsGraphicsPCIState *s)
++{
++    uint32_t i;
++
++    WITH_QEMU_LOCK_GUARD(&s->watch_lock) {
++        s->watch_closed = true;
++        for (i = 0; i < RVG_GRAPHICS_DISPLAYS_MAX; i++) {
++            s->heads[i].watch = (ReimsGraphicsWatch) { .on = false };
++        }
++    }
++    if (s->watch_logs[0].on) {
++        reims_graphics_watch_log_stop(&s->region, &s->watch_logs[0],
++                                      RVG_GRAPHICS_PCI_BAR_REGION);
++    }
++    if (s->watch_logs[1].on) {
++        reims_graphics_watch_log_stop(&s->scanouts, &s->watch_logs[1],
++                                      RVG_GRAPHICS_PCI_BAR_SCANOUTS);
++    }
++}
++
++/*
 + * The host's physical address bits, as KVM and WHPX bound a guest physical
 + * address they map by them: CPUID leaf 0x80000008's EAX[7:0], or 36 where the
 + * host has no such leaf, as QEMU's host_cpu_phys_bits answers, which only the
@@ -10930,6 +11198,9 @@ index 00000000000..ddaabe54f5a
 +    qemu_cond_init(&s->read_ended);
 +    qemu_mutex_init(&s->pool_lock);
 +    QSIMPLEQ_INIT(&s->pool_asks);
++    qemu_mutex_init(&s->watch_lock);
++    s->watch_logs[0].addr = PCI_BAR_UNMAPPED;
++    s->watch_logs[1].addr = PCI_BAR_UNMAPPED;
 +    s->pool_pieces = g_ptr_array_new();
 +    for (i = 0; i < RVG_GRAPHICS_DISPLAYS_MAX; i++) {
 +        s->heads[i].s = s;
@@ -11043,6 +11314,7 @@ index 00000000000..ddaabe54f5a
 +        msix_uninit(dev, &s->bar0, &s->bar0);
 +    }
 +    reims_graphics_pool_close(s);
++    reims_graphics_watch_close(s);
 +    device = s->device;
 +    s->device = NULL;
 +    if (quit) {
@@ -11571,6 +11843,7 @@ index 00000000000..ddaabe54f5a
 +        .cursor_move_at = reims_graphics_cursor_move_at_cb,
 +        .pool_add = reims_graphics_pool_add_cb,
 +        .pool_remove = reims_graphics_pool_remove_cb,
++        .scanout_written = reims_graphics_pci_scanout_written_cb,
 +    };
 +    /* Each display's window, its callbacks' ctx the display's head. */
 +    RvgWindowCallbacks window_callbacks[RVG_GRAPHICS_DISPLAYS_MAX];
@@ -11732,6 +12005,7 @@ index 00000000000..ddaabe54f5a
 +    /* The windows' input runs from here on; the callbacks need the BHs. */
 +    s->event_bh = qemu_bh_new(reims_graphics_event_bh, s);
 +    s->pool_bh = qemu_bh_new(reims_graphics_pool_bh, s);
++    s->watch_bh = qemu_bh_new(reims_graphics_watch_bh, s);
 +    status = rvg_graphics_device_create(&config, &s->device);
 +    if (status != RVG_OK) {
 +        error_setg(errp, "%s: rvg_graphics_device_create: %s",
@@ -11902,6 +12176,10 @@ index 00000000000..ddaabe54f5a
 +    }
 +    g_ptr_array_free(s->pool_pieces, true);
 +    qemu_mutex_destroy(&s->pool_lock);
++    if (s->watch_bh) {
++        qemu_bh_delete(s->watch_bh);
++    }
++    qemu_mutex_destroy(&s->watch_lock);
 +}
 +
 +static const Property reims_graphics_pci_properties[] = {
@@ -12254,7 +12532,7 @@ index d004e8b4431..84bcf4df0ab 100644
      applesmc_add_key(s, "OSK0", 32, s->osk);
      applesmc_add_key(s, "OSK1", 32, s->osk + 32);
 diff --git a/hw/nvme/ctrl.c b/hw/nvme/ctrl.c
-index 76ff92c9eb6..1722316c649 100644
+index 886d15920c4..36affb76c2f 100644
 --- a/hw/nvme/ctrl.c
 +++ b/hw/nvme/ctrl.c
 @@ -207,6 +207,7 @@
@@ -12273,7 +12551,7 @@ index 76ff92c9eb6..1722316c649 100644
  }
  
  static inline void nvme_sg_init(NvmeCtrl *n, NvmeSg *sg, bool dma)
-@@ -2151,6 +2153,74 @@ static inline bool nvme_is_write(NvmeRequest *req)
+@@ -2165,6 +2167,74 @@ static inline bool nvme_is_write(NvmeRequest *req)
             rw->opcode == NVME_CMD_WRITE_ZEROES;
  }
  
@@ -12348,7 +12626,7 @@ index 76ff92c9eb6..1722316c649 100644
  static void nvme_misc_cb(void *opaque, int ret)
  {
      NvmeRequest *req = opaque;
-@@ -2159,6 +2229,19 @@ static void nvme_misc_cb(void *opaque, int ret)
+@@ -2173,6 +2243,19 @@ static void nvme_misc_cb(void *opaque, int ret)
      trace_pci_nvme_misc_cb(cid);
  
      if (ret) {
@@ -12368,7 +12646,7 @@ index 76ff92c9eb6..1722316c649 100644
          if (!req->status) {
              req->status = NVME_INTERNAL_DEV_ERROR;
          }
-@@ -2179,6 +2262,20 @@ void nvme_rw_complete_cb(void *opaque, int ret)
+@@ -2193,6 +2276,20 @@ void nvme_rw_complete_cb(void *opaque, int ret)
  
      trace_pci_nvme_rw_complete_cb(nvme_cid(req), blk_name(blk));
  
@@ -12389,7 +12667,7 @@ index 76ff92c9eb6..1722316c649 100644
      if (ret) {
          Error *err = NULL;
  
-@@ -3550,6 +3647,10 @@ static void nvme_flush_ns_cb(void *opaque, int ret)
+@@ -3569,6 +3666,10 @@ static void nvme_flush_ns_cb(void *opaque, int ret)
      if (ret < 0) {
          iocb->ret = ret;
          iocb->req->status = NVME_WRITE_FAULT;
@@ -12400,7 +12678,7 @@ index 76ff92c9eb6..1722316c649 100644
          goto out;
      } else if (iocb->ret < 0) {
          goto out;
-@@ -4758,6 +4859,49 @@ static uint16_t nvme_io_cmd(NvmeCtrl *n, NvmeRequest *req)
+@@ -4786,6 +4887,49 @@ static uint16_t nvme_io_cmd(NvmeCtrl *n, NvmeRequest *req)
      g_assert_not_reached();
  }
  
@@ -12450,7 +12728,7 @@ index 76ff92c9eb6..1722316c649 100644
  static void nvme_cq_notifier(EventNotifier *e)
  {
      NvmeCQueue *cq = container_of(e, NvmeCQueue, notifier);
-@@ -9685,6 +9829,9 @@ static void nvme_realize(PCIDevice *pci_dev, Error **errp)
+@@ -9725,6 +9869,9 @@ static void nvme_realize(PCIDevice *pci_dev, Error **errp)
      if (!nvme_set_migration_blockers(n, pci_dev, errp)) {
          return;
      }
@@ -12460,7 +12738,7 @@ index 76ff92c9eb6..1722316c649 100644
  }
  
  static void nvme_exit(PCIDevice *pci_dev)
-@@ -9693,6 +9840,11 @@ static void nvme_exit(PCIDevice *pci_dev)
+@@ -9733,6 +9880,11 @@ static void nvme_exit(PCIDevice *pci_dev)
      NvmeNamespace *ns;
      int i;
  
@@ -12472,7 +12750,7 @@ index 76ff92c9eb6..1722316c649 100644
      nvme_ctrl_reset(n, NVME_RESET_FUNCTION);
  
      for (i = 1; i <= NVME_MAX_NAMESPACES; i++) {
-@@ -9746,6 +9898,7 @@ static void nvme_exit(PCIDevice *pci_dev)
+@@ -9786,6 +9938,7 @@ static void nvme_exit(PCIDevice *pci_dev)
  
  static const Property nvme_props[] = {
      DEFINE_BLOCK_PROPERTIES(NvmeCtrl, namespace.blkconf),
@@ -12480,7 +12758,7 @@ index 76ff92c9eb6..1722316c649 100644
      DEFINE_PROP_LINK("pmrdev", NvmeCtrl, pmr.dev, TYPE_MEMORY_BACKEND,
                       HostMemoryBackend *),
      DEFINE_PROP_LINK("subsys", NvmeCtrl, subsys, TYPE_NVME_SUBSYS,
-@@ -10135,6 +10288,11 @@ static bool pre_save_validate_aer_req(NvmeRequest *req, Error **errp)
+@@ -10175,6 +10328,11 @@ static bool pre_save_validate_aer_req(NvmeRequest *req, Error **errp)
          return false;
      }
  
@@ -12492,7 +12770,7 @@ index 76ff92c9eb6..1722316c649 100644
      if (req->sg.flags & NVME_SG_ALLOC) {
          error_setg(errp, "unexpected NVME_SG_ALLOC flag in req->sg.flags");
          return false;
-@@ -10165,6 +10323,11 @@ static bool pre_save_validate_cq_req(NvmeRequest *req, Error **errp)
+@@ -10205,6 +10363,11 @@ static bool pre_save_validate_cq_req(NvmeRequest *req, Error **errp)
          return false;
      }
  
@@ -12504,7 +12782,7 @@ index 76ff92c9eb6..1722316c649 100644
      if (req->sg.flags & NVME_SG_ALLOC) {
          error_setg(errp, "unexpected NVME_SG_ALLOC flag in req->sg.flags");
          return false;
-@@ -10257,6 +10420,12 @@ static bool nvme_ctrl_pre_save(void *opaque, Error **errp)
+@@ -10297,6 +10460,12 @@ static bool nvme_ctrl_pre_save(void *opaque, Error **errp)
                                                   sq->head, sq->tail, sq->size);
  
          QTAILQ_FOREACH(req, &sq->out_req_list, entry) {
@@ -12518,7 +12796,7 @@ index 76ff92c9eb6..1722316c649 100644
          }
      }
 diff --git a/hw/nvme/ns.c b/hw/nvme/ns.c
-index 7f0f9ac7662..6604fe20578 100644
+index 5d20f230018..83e2fb09558 100644
 --- a/hw/nvme/ns.c
 +++ b/hw/nvme/ns.c
 @@ -176,6 +176,9 @@ static int nvme_ns_init_blk(NvmeNamespace *ns, Error **errp)
@@ -12531,7 +12809,7 @@ index 7f0f9ac7662..6604fe20578 100644
      if (ns->blkconf.discard_granularity == -1) {
          ns->blkconf.discard_granularity =
              MAX(ns->blkconf.logical_block_size, MIN_DISCARD_GRANULARITY);
-@@ -1058,6 +1061,7 @@ const VMStateDescription nvme_vmstate_ns = {
+@@ -1064,6 +1067,7 @@ const VMStateDescription nvme_vmstate_ns = {
  
  static const Property nvme_ns_props[] = {
      DEFINE_BLOCK_PROPERTIES(NvmeNamespace, blkconf),
@@ -12540,10 +12818,10 @@ index 7f0f9ac7662..6604fe20578 100644
      DEFINE_PROP_BOOL("shared", NvmeNamespace, params.shared, true),
      DEFINE_PROP_UINT32("nsid", NvmeNamespace, params.nsid, 0),
 diff --git a/hw/nvme/nvme.h b/hw/nvme/nvme.h
-index 43e3c916f73..1c364f493e2 100644
+index 848786c18b1..a07944d7c2f 100644
 --- a/hw/nvme/nvme.h
 +++ b/hw/nvme/nvme.h
-@@ -450,6 +450,13 @@ typedef struct NvmeRequest {
+@@ -451,6 +451,13 @@ typedef struct NvmeRequest {
      BlockAcctCookie         acct;
      NvmeSg                  sg;
      bool                    atomic_write;
@@ -12557,7 +12835,7 @@ index 43e3c916f73..1c364f493e2 100644
      QTAILQ_ENTRY(NvmeRequest)entry;
      /*
       * If you add a new field here, please make sure to update
-@@ -684,6 +691,9 @@ typedef struct NvmeCtrl {
+@@ -685,6 +692,9 @@ typedef struct NvmeCtrl {
  
      /* Migration-related stuff */
      Error *migration_blocker;
@@ -13780,7 +14058,7 @@ index b124251ae33..628d1d00b3f 100644
  
      if (s->msix != ON_OFF_AUTO_OFF) {
 diff --git a/hw/usb/hcd-xhci.c b/hw/usb/hcd-xhci.c
-index 5d7a77b8bcf..baa287f65f7 100644
+index b5cc1ad2ff5..7a39b9e8a52 100644
 --- a/hw/usb/hcd-xhci.c
 +++ b/hw/usb/hcd-xhci.c
 @@ -115,6 +115,8 @@
@@ -13811,7 +14089,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
  static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid);
  static TRBCCode xhci_disable_ep(XHCIState *xhci, unsigned int slotid,
                                  unsigned int epid);
-@@ -578,18 +583,45 @@ static void xhci_intr_update(XHCIState *xhci, int v)
+@@ -595,18 +600,45 @@ static void xhci_intr_update(XHCIState *xhci, int v)
      }
  }
  
@@ -13864,7 +14142,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
          return;
      }
  
-@@ -598,11 +630,24 @@ static void xhci_intr_raise(XHCIState *xhci, int v)
+@@ -615,11 +647,24 @@ static void xhci_intr_raise(XHCIState *xhci, int v)
      }
      if (xhci->intr_raise) {
          if (xhci->intr_raise(xhci, v, true)) {
@@ -13890,7 +14168,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
  static inline int xhci_running(XHCIState *xhci)
  {
      return !(xhci->usbsts & USBSTS_HCH);
-@@ -643,7 +688,13 @@ static void xhci_write_event(XHCIState *xhci, XHCIEvent *event, int v)
+@@ -660,7 +705,13 @@ static void xhci_write_event(XHCIState *xhci, XHCIEvent *event, int v)
      }
  }
  
@@ -13905,7 +14183,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
  {
      XHCIInterrupter *intr;
      dma_addr_t erdp;
-@@ -681,11 +732,20 @@ static void xhci_event(XHCIState *xhci, XHCIEvent *event, int v)
+@@ -698,11 +749,20 @@ static void xhci_event(XHCIState *xhci, XHCIEvent *event, int v)
          DPRINTF("xhci: ER %d full, drop event\n", v);
      } else {
          xhci_write_event(xhci, event, v);
@@ -13926,7 +14204,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
  static void xhci_ring_init(XHCIState *xhci, XHCIRing *ring,
                             dma_addr_t base)
  {
-@@ -843,6 +903,7 @@ static void xhci_er_reset(XHCIState *xhci, int v)
+@@ -860,6 +920,7 @@ static void xhci_er_reset(XHCIState *xhci, int v)
  
      intr->er_ep_idx = 0;
      intr->er_pcs = 1;
@@ -13934,7 +14212,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
  
      DPRINTF("xhci: event ring[%d]:" DMA_ADDR_FMT " [%d]\n",
              v, intr->er_start, intr->er_size);
-@@ -1095,6 +1156,11 @@ static void xhci_ep_kick_timer(void *opaque)
+@@ -1112,6 +1173,11 @@ static void xhci_ep_kick_timer(void *opaque)
      XHCIEPContext *epctx = opaque;
      MemReentrancyGuard *guard = &epctx->xhci->parent.mem_reentrancy_guard;
  
@@ -13946,7 +14224,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
      assert(!guard->engaged_in_io);
      guard->engaged_in_io = true;
  
-@@ -1141,6 +1207,7 @@ static void xhci_init_epctx(XHCIEPContext *epctx,
+@@ -1158,6 +1224,7 @@ static void xhci_init_epctx(XHCIEPContext *epctx,
      }
  
      epctx->interval = 1u << MIN((ctx[0] >> 16) & 0xffu, 18u);
@@ -13954,7 +14232,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
  }
  
  static TRBCCode xhci_enable_ep(XHCIState *xhci, unsigned int slotid,
-@@ -1453,6 +1520,7 @@ static TRBCCode xhci_set_ep_dequeue(XHCIState *xhci, unsigned int slotid,
+@@ -1470,6 +1537,7 @@ static TRBCCode xhci_set_ep_dequeue(XHCIState *xhci, unsigned int slotid,
          xhci_ring_init(xhci, &epctx->ring, dequeue & ~0xF);
          epctx->ring.ccs = dequeue & 1;
      }
@@ -13962,7 +14240,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
  
      xhci_set_ep_state(xhci, epctx, sctx, EP_STOPPED);
  
-@@ -1509,12 +1577,34 @@ err:
+@@ -1526,12 +1594,34 @@ err:
      return -1;
  }
  
@@ -13999,7 +14277,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
      XHCIEvent event = {ER_TRANSFER, CC_SUCCESS};
      XHCIState *xhci = xfer->epctx->xhci;
      int i;
-@@ -1524,6 +1614,8 @@ static void xhci_xfer_report(XHCITransfer *xfer)
+@@ -1541,6 +1631,8 @@ static void xhci_xfer_report(XHCITransfer *xfer)
      for (i = 0; i < xfer->trb_count; i++) {
          XHCITRB *trb = &xfer->trbs[i];
          unsigned int chunk = 0;
@@ -14008,7 +14286,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
  
          switch (TRB_TYPE(*trb)) {
          case TR_SETUP:
-@@ -1538,32 +1630,56 @@ static void xhci_xfer_report(XHCITransfer *xfer)
+@@ -1555,32 +1647,56 @@ static void xhci_xfer_report(XHCITransfer *xfer)
              chunk = trb->status & 0x1ffff;
              if (chunk > left) {
                  chunk = left;
@@ -14081,7 +14359,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
              if (TRB_TYPE(*trb) == TR_EVDATA) {
                  event.ptr = trb->parameter;
                  event.flags |= TRB_EV_ED;
-@@ -1571,20 +1687,28 @@ static void xhci_xfer_report(XHCITransfer *xfer)
+@@ -1588,20 +1704,28 @@ static void xhci_xfer_report(XHCITransfer *xfer)
                  DPRINTF("xhci_xfer_data: EDTLA=%d\n", event.length);
                  edtla = 0;
              }
@@ -14118,7 +14396,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
      }
  }
  
-@@ -1775,11 +1899,22 @@ static void xhci_calc_iso_kick(XHCIState *xhci, XHCITransfer *xfer,
+@@ -1792,11 +1916,22 @@ static void xhci_calc_iso_kick(XHCIState *xhci, XHCITransfer *xfer,
              xfer->mfindex_kick = asap;
          }
      } else {
@@ -14142,7 +14420,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
          }
      }
  }
-@@ -1859,7 +1994,8 @@ static int xhci_fire_transfer(XHCIState *xhci, XHCITransfer *xfer, XHCIEPContext
+@@ -1876,7 +2011,8 @@ static int xhci_fire_transfer(XHCIState *xhci, XHCITransfer *xfer, XHCIEPContext
  }
  
  static void xhci_kick_ep(XHCIState *xhci, unsigned int slotid,
@@ -14152,7 +14430,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
  {
      XHCIEPContext *epctx;
  
-@@ -1877,6 +2013,15 @@ static void xhci_kick_ep(XHCIState *xhci, unsigned int slotid,
+@@ -1894,6 +2030,15 @@ static void xhci_kick_ep(XHCIState *xhci, unsigned int slotid,
          return;
      }
  
@@ -14168,7 +14446,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
      if (epctx->kick_active) {
          return;
      }
-@@ -1971,8 +2116,14 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
+@@ -1988,8 +2133,14 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
      while (1) {
          length = xhci_ring_chain_length(xhci, ring);
          if (length <= 0) {
@@ -14185,7 +14463,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
                  XHCIEvent ev = { ER_TRANSFER };
                  ev.ccode  = epctx->type == ET_ISO_IN ?
                      CC_RING_OVERRUN : CC_RING_UNDERRUN;
-@@ -1980,6 +2131,7 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
+@@ -1997,6 +2148,7 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
                  ev.epid   = epctx->epid;
                  ev.ptr    = epctx->ring.dequeue;
                  xhci_event(xhci, &ev, xhci->slots[epctx->slotid-1].intr);
@@ -14193,7 +14471,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
              }
              break;
          }
-@@ -1987,6 +2139,7 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
+@@ -2004,6 +2156,7 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
          if (xfer == NULL) {
              break;
          }
@@ -14201,7 +14479,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
  
          for (i = 0; i < length; i++) {
              TRBType type;
-@@ -2400,10 +2553,16 @@ static TRBCCode xhci_reset_slot(XHCIState *xhci, unsigned int slotid)
+@@ -2416,10 +2569,16 @@ static TRBCCode xhci_reset_slot(XHCIState *xhci, unsigned int slotid)
      return CC_SUCCESS;
  }
  
@@ -14218,7 +14496,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
      if (slotid < 1 || slotid > xhci->numslots) {
          DPRINTF("xhci: bad slot id %d\n", slotid);
          event->ccode = CC_TRB_ERROR;
-@@ -2481,9 +2640,8 @@ static void xhci_process_commands(XHCIState *xhci)
+@@ -2497,9 +2656,8 @@ static void xhci_process_commands(XHCIState *xhci)
  {
      XHCITRB trb;
      TRBType type;
@@ -14229,7 +14507,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
  
      DPRINTF("xhci_process_commands()\n");
      if (!xhci_running(xhci)) {
-@@ -2494,7 +2652,17 @@ static void xhci_process_commands(XHCIState *xhci)
+@@ -2510,7 +2668,17 @@ static void xhci_process_commands(XHCIState *xhci)
      xhci->crcr_low |= CRCR_CRR;
  
      while ((type = xhci_ring_fetch(xhci, &xhci->cmd_ring, &trb, &addr))) {
@@ -14248,7 +14526,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
          switch (type) {
          case CR_ENABLE_SLOT:
              for (i = 0; i < xhci->numslots; i++) {
-@@ -2508,6 +2676,7 @@ static void xhci_process_commands(XHCIState *xhci)
+@@ -2524,6 +2692,7 @@ static void xhci_process_commands(XHCIState *xhci)
              } else {
                  slotid = i+1;
                  event.ccode = xhci_enable_slot(xhci, slotid);
@@ -14256,7 +14534,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
              }
              break;
          case CR_DISABLE_SLOT:
-@@ -2569,6 +2738,20 @@ static void xhci_process_commands(XHCIState *xhci)
+@@ -2585,6 +2754,20 @@ static void xhci_process_commands(XHCIState *xhci)
                  event.ccode = xhci_reset_slot(xhci, slotid);
              }
              break;
@@ -14277,7 +14555,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
          case CR_GET_PORT_BANDWIDTH:
              event.ccode = xhci_get_port_bandwidth(xhci, trb.parameter);
              break;
-@@ -2590,7 +2773,7 @@ static void xhci_process_commands(XHCIState *xhci)
+@@ -2606,7 +2789,7 @@ static void xhci_process_commands(XHCIState *xhci)
                  uint32_t val = xhci_nec_challenge(chi, clo);
                  event.length = val & 0xFFFF;
                  event.epid = val >> 16;
@@ -14286,7 +14564,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
                  event.type = 48; /* NEC reply */
              } else {
                  event.ccode = CC_TRB_ERROR;
-@@ -2601,7 +2784,6 @@ static void xhci_process_commands(XHCIState *xhci)
+@@ -2617,7 +2800,6 @@ static void xhci_process_commands(XHCIState *xhci)
              event.ccode = CC_TRB_ERROR;
              break;
          }
@@ -14294,7 +14572,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
          xhci_event(xhci, &event, 0);
  
          if (count++ > COMMAND_LIMIT) {
-@@ -2718,6 +2900,7 @@ static void xhci_reset(DeviceState *dev)
+@@ -2734,6 +2916,7 @@ static void xhci_reset(DeviceState *dev)
      xhci->dcbaap_low = 0;
      xhci->dcbaap_high = 0;
      xhci->config = 0;
@@ -14302,7 +14580,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
  
      for (i = 0; i < xhci->numslots; i++) {
          xhci_disable_slot(xhci, i+1);
-@@ -2729,7 +2912,9 @@ static void xhci_reset(DeviceState *dev)
+@@ -2745,7 +2928,9 @@ static void xhci_reset(DeviceState *dev)
  
      for (i = 0; i < xhci->numintrs; i++) {
          xhci->intr[i].iman = 0;
@@ -14313,7 +14591,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
          xhci->intr[i].erstsz = 0;
          xhci->intr[i].erstba_low = 0;
          xhci->intr[i].erstba_high = 0;
-@@ -2771,6 +2956,9 @@ static uint64_t xhci_cap_read(void *ptr, hwaddr reg, unsigned size)
+@@ -2787,6 +2972,9 @@ static uint64_t xhci_cap_read(void *ptr, hwaddr reg, unsigned size)
          } else {
              ret = 0x00080001 | (xhci->max_pstreams_mask << 12);
          }
@@ -14323,7 +14601,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
          break;
      case 0x14: /* DBOFF */
          ret = OFF_DOORBELL;
-@@ -2778,6 +2966,9 @@ static uint64_t xhci_cap_read(void *ptr, hwaddr reg, unsigned size)
+@@ -2794,6 +2982,9 @@ static uint64_t xhci_cap_read(void *ptr, hwaddr reg, unsigned size)
      case 0x18: /* RTSOFF */
          ret = OFF_RUNTIME;
          break;
@@ -14333,7 +14611,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
  
      /* extended capabilities */
      case 0x20: /* Supported Protocol:00 */
-@@ -3062,7 +3253,7 @@ static uint64_t xhci_runtime_read(void *ptr, hwaddr reg,
+@@ -3078,7 +3269,7 @@ static uint64_t xhci_runtime_read(void *ptr, hwaddr reg,
              ret = intr->iman;
              break;
          case 0x04: /* IMOD */
@@ -14342,7 +14620,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
              break;
          case 0x08: /* ERSTSZ */
              ret = intr->erstsz;
-@@ -3118,8 +3309,16 @@ static void xhci_runtime_write(void *ptr, hwaddr reg,
+@@ -3134,8 +3325,16 @@ static void xhci_runtime_write(void *ptr, hwaddr reg,
          intr->iman |= val & IMAN_IE;
          xhci_intr_update(xhci, v);
          break;
@@ -14361,7 +14639,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
          break;
      case 0x08: /* ERSTSZ */
          intr->erstsz = val & 0xffff;
-@@ -3141,15 +3340,19 @@ static void xhci_runtime_write(void *ptr, hwaddr reg,
+@@ -3157,15 +3356,19 @@ static void xhci_runtime_write(void *ptr, hwaddr reg,
              intr->erdp_low &= ~ERDP_EHB;
          }
          intr->erdp_low = (val & ~ERDP_EHB) | (intr->erdp_low & ERDP_EHB);
@@ -14384,7 +14662,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
          break;
      case 0x1c: /* ERDP high */
          intr->erdp_high = val;
-@@ -3198,7 +3401,7 @@ static void xhci_doorbell_write(void *ptr, hwaddr reg,
+@@ -3214,7 +3417,7 @@ static void xhci_doorbell_write(void *ptr, hwaddr reg,
              DPRINTF("xhci: bad doorbell %d write: 0x%x\n",
                      (int)reg, (uint32_t)val);
          } else {
@@ -14393,7 +14671,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
          }
      }
  }
-@@ -3379,7 +3582,7 @@ static void xhci_wakeup_endpoint(USBBus *bus, USBEndpoint *ep,
+@@ -3395,7 +3598,7 @@ static void xhci_wakeup_endpoint(USBBus *bus, USBEndpoint *ep,
          return;
      }
      prev_engaged = xhci_engage_reentrancy_guard(xhci);
@@ -14402,7 +14680,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
      xhci_restore_reentrancy_guard(xhci, prev_engaged);
  }
  
-@@ -3404,6 +3607,8 @@ static void usb_xhci_init(XHCIState *xhci)
+@@ -3420,6 +3623,8 @@ static void usb_xhci_init(XHCIState *xhci)
      xhci->numports = xhci->numports_2 + xhci->numports_3;
  
      usb_bus_new(&xhci->bus, sizeof(xhci->bus), &xhci_bus_ops, xhci->hostOpaque);
@@ -14411,7 +14689,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
  
      for (i = 0; i < usbports; i++) {
          speedmask = 0;
-@@ -3462,6 +3667,12 @@ static void usb_xhci_realize(DeviceState *dev, Error **errp)
+@@ -3478,6 +3683,12 @@ static void usb_xhci_realize(DeviceState *dev, Error **errp)
  
      usb_xhci_init(xhci);
      xhci->mfwrap_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, xhci_mfwrap_timer, xhci);
@@ -14424,7 +14702,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
  
      memory_region_init(&xhci->mem, OBJECT(dev), "xhci", XHCI_LEN_REGS);
      memory_region_init_io(&xhci->mem_cap, OBJECT(dev), &xhci_cap_ops, xhci,
-@@ -3503,6 +3714,9 @@ static void usb_xhci_unrealize(DeviceState *dev)
+@@ -3519,6 +3730,9 @@ static void usb_xhci_unrealize(DeviceState *dev)
          timer_free(xhci->mfwrap_timer);
          xhci->mfwrap_timer = NULL;
      }
@@ -14434,7 +14712,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
  
      memory_region_del_subregion(&xhci->mem, &xhci->mem_cap);
      memory_region_del_subregion(&xhci->mem, &xhci->mem_oper);
-@@ -3617,9 +3831,32 @@ static bool xhci_er_full(void *opaque, int version_id)
+@@ -3630,9 +3844,32 @@ static bool xhci_er_full(void *opaque, int version_id)
      return false;
  }
  
@@ -14467,7 +14745,7 @@ index 5d7a77b8bcf..baa287f65f7 100644
      .fields = (const VMStateField[]) {
          /* registers */
          VMSTATE_UINT32(iman,          XHCIInterrupter),
-@@ -3649,10 +3886,32 @@ static const VMStateDescription vmstate_xhci_intr = {
+@@ -3662,10 +3899,32 @@ static const VMStateDescription vmstate_xhci_intr = {
      }
  };
  
@@ -14550,7 +14828,7 @@ index 5cb9e06d1d6..b8814f43a4b 100644
  } XHCIState;
  
 diff --git a/hw/usb/host-libusb.c b/hw/usb/host-libusb.c
-index 8dbf66f37b0..38d442ec8c0 100644
+index 78f939b15bf..b5240f43fbf 100644
 --- a/hw/usb/host-libusb.c
 +++ b/hw/usb/host-libusb.c
 @@ -51,6 +51,8 @@
@@ -17553,7 +17831,7 @@ index 620256f310d..03d721ec0d6 100644
                            Error **errp)
  {
 diff --git a/meson.build b/meson.build
-index 40e3f4ec44c..ce986accbdc 100644
+index 38bb8b462c7..d90aa710550 100644
 --- a/meson.build
 +++ b/meson.build
 @@ -828,7 +828,7 @@ socket = []
@@ -17591,7 +17869,7 @@ index 40e3f4ec44c..ce986accbdc 100644
  ###############################################
  # Host-specific configuration of accelerators #
  ###############################################
-@@ -3391,10 +3399,11 @@ foreach target : target_dirs
+@@ -3393,10 +3401,11 @@ foreach target : target_dirs
      target_kconfig += 'CONFIG_' + config_target['TARGET_ARCH'].to_upper() + '=y'
      target_kconfig += 'CONFIG_TARGET_BIG_ENDIAN=' + config_target['TARGET_BIG_ENDIAN']
  
@@ -17607,7 +17885,7 @@ index 40e3f4ec44c..ce986accbdc 100644
      endif
  
      config_input = meson.get_external_property(target, 'default')
-@@ -5012,8 +5021,8 @@ summary_info += {'libdw':             libdw}
+@@ -5014,8 +5023,8 @@ summary_info += {'libdw':             libdw}
  if host_os == 'freebsd'
    summary_info += {'libinotify-kqueue': inotify}
  endif
@@ -19659,10 +19937,10 @@ index 04ab0c84a3f..0b54b2d988e 100644
      bool expose_tcg;
      bool migratable;
 diff --git a/target/i386/kvm/kvm.c b/target/i386/kvm/kvm.c
-index 644c45fb0a0..146e020200e 100644
+index 6c852299718..06393f64095 100644
 --- a/target/i386/kvm/kvm.c
 +++ b/target/i386/kvm/kvm.c
-@@ -5713,6 +5713,19 @@ static int kvm_get_nested_state(X86CPU *cpu)
+@@ -5728,6 +5728,19 @@ static int kvm_get_nested_state(X86CPU *cpu)
      return ret;
  }
  
@@ -19682,7 +19960,7 @@ index 644c45fb0a0..146e020200e 100644
  int kvm_arch_put_registers(CPUState *cpu, KvmPutState level, Error **errp)
  {
      X86CPU *x86_cpu = X86_CPU(cpu);
-@@ -5787,6 +5800,10 @@ int kvm_arch_put_registers(CPUState *cpu, KvmPutState level, Error **errp)
+@@ -5802,6 +5815,10 @@ int kvm_arch_put_registers(CPUState *cpu, KvmPutState level, Error **errp)
          error_setg_errno(errp, -ret, "Failed to set MSRs");
          return ret;
      }
@@ -19693,7 +19971,7 @@ index 644c45fb0a0..146e020200e 100644
      ret = kvm_put_kvm_regs(x86_cpu);
      if (ret < 0) {
          error_setg_errno(errp, -ret, "Failed to set KVM type registers");
-@@ -7136,7 +7153,17 @@ void kvm_arch_accel_class_init(ObjectClass *oc)
+@@ -7151,7 +7168,17 @@ void kvm_arch_accel_class_init(ObjectClass *oc)
                                            "memory type settings (default: auto)");
  }
  
@@ -21803,7 +22081,7 @@ index 00000000000..6366e500f6e
 +    return g_test_run();
 +}
 diff --git a/tests/qtest/usb-hcd-xhci-test.c b/tests/qtest/usb-hcd-xhci-test.c
-index add2290bffa..2a160d1b198 100644
+index be09b838c5d..64cbfa4030f 100644
 --- a/tests/qtest/usb-hcd-xhci-test.c
 +++ b/tests/qtest/usb-hcd-xhci-test.c
 @@ -16,6 +16,7 @@
@@ -21826,7 +22104,7 @@ index add2290bffa..2a160d1b198 100644
  #define XHCI_ERSTSZ             0x28
  #define XHCI_ERSTBA             0x30
  #define XHCI_ERDP               0x38
-@@ -39,29 +44,60 @@
+@@ -39,30 +44,60 @@
  #define PORTSC_PP               (1 << 9)
  #define CRCR_RCS                (1 << 0)
  #define ERDP_EHB                (1 << 3)
@@ -21867,7 +22145,7 @@ index add2290bffa..2a160d1b198 100644
 +#define CR_NEC_FIRMWARE_REVISION 49
 +#define CR_NEC_CHALLENGE_RESPONSE 50
  #define CC_SUCCESS              1
-+#define CC_TRB_ERROR            5
+ #define CC_TRB_ERROR            5
 +#define CC_STALL_ERROR          6
 +#define CC_SLOT_NOT_ENABLED     11
 +#define CC_SHORT_PACKET         13
@@ -21886,31 +22164,30 @@ index add2290bffa..2a160d1b198 100644
 +
  #define XHCI_RING_TRBS          64
  #define XHCI_MICROFRAME_NS      125000
- 
-@@ -71,7 +107,7 @@ typedef struct XHCITest {
+ /* in the PCI hole of the pc machine, nothing is mapped there */
+@@ -74,7 +109,7 @@ typedef struct XHCITest {
      QPCIBus *bus;
      struct qhc hc;
      uint32_t oper, runtime, doorbell;
--    uint64_t cmd_ring, event_ring, input_ctx;
+-    uint64_t dcbaa, cmd_ring, event_ring, input_ctx;
 +    uint64_t dcbaa, cmd_ring, event_ring, input_ctx, dev_ctx;
      unsigned int cmd_idx, event_idx;
      unsigned int port, slot;
  } XHCITest;
-@@ -243,18 +279,20 @@ static unsigned int xhci_command(XHCITest *x, uint64_t parameter,
+@@ -260,18 +295,20 @@ static unsigned int xhci_command(XHCITest *x, uint64_t parameter,
  }
  
  /*
-- * Start qemu-xhci with one USB device, run the controller and bring the
-- * device to the Addressed state.
+- * Start qemu-xhci with one USB device, run the controller, enable a slot
+- * for the device and fill in the input context for Address Device.
 + * Start xHC hc with one USB device, run the controller, enable a slot for
 + * the device and fill in the input context for Address Device.
   */
--static void xhci_test_start(XHCITest *x, const char *usb_device)
+-static void xhci_test_init(XHCITest *x, const char *usb_device)
 +static void xhci_test_init_hc(XHCITest *x, const char *machine,
 +                              const char *hc, const char *usb_device)
  {
--    uint64_t dcbaa, erst, ep0_ring;
-+    uint64_t erst, ep0_ring;
+     uint64_t erst, ep0_ring;
      unsigned int maxports;
  
      memset(x, 0, sizeof(*x));
@@ -21923,43 +22200,32 @@ index add2290bffa..2a160d1b198 100644
      pc_alloc_init(&x->alloc, x->qts, ALLOC_NO_FLAGS);
      x->bus = qpci_new_pc(x->qts, NULL);
      qusb_pci_init_one(x->bus, &x->hc, QPCI_DEVFN(4, 0), 0);
-@@ -267,14 +305,14 @@ static void xhci_test_start(XHCITest *x, const char *usb_device)
-     xhci_writel(x, x->oper + XHCI_USBCMD, USBCMD_HCRST);
-     g_assert_false(xhci_readl(x, x->oper + XHCI_USBCMD) & USBCMD_HCRST);
- 
--    dcbaa = xhci_alloc_page(x);
-+    x->dcbaa = xhci_alloc_page(x);
-     erst = xhci_alloc_page(x);
-     x->cmd_ring = xhci_alloc_page(x);
-     x->event_ring = xhci_alloc_page(x);
-     x->input_ctx = xhci_alloc_page(x);
- 
-     xhci_writel(x, x->oper + XHCI_CONFIG, 1);
--    xhci_writeq(x, x->oper + XHCI_DCBAAP, dcbaa);
-+    xhci_writeq(x, x->oper + XHCI_DCBAAP, x->dcbaa);
-     qtest_writeq(x->qts, erst, x->event_ring);
-     qtest_writel(x->qts, erst + 8, XHCI_RING_TRBS);
-     xhci_writel(x, x->runtime + XHCI_ERSTSZ, 1);
-@@ -296,7 +334,8 @@ static void xhci_test_start(XHCITest *x, const char *usb_device)
+@@ -313,7 +350,8 @@ static void xhci_test_init(XHCITest *x, const char *usb_device)
      }
  
      x->slot = xhci_command(x, 0, TRB_TYPE(CR_ENABLE_SLOT));
--    qtest_writeq(x->qts, dcbaa + 8 * x->slot, xhci_alloc_page(x));
+-    qtest_writeq(x->qts, x->dcbaa + 8 * x->slot, xhci_alloc_page(x));
 +    x->dev_ctx = xhci_alloc_page(x);
 +    qtest_writeq(x->qts, x->dcbaa + 8 * x->slot, x->dev_ctx);
  
      /* input control context: add slot and ep0 */
      qtest_writel(x->qts, x->input_ctx + 0x04, 0x3);
-@@ -308,10 +347,28 @@ static void xhci_test_start(XHCITest *x, const char *usb_device)
-     qtest_writel(x->qts, x->input_ctx + 0x44,
-                  (64 << 16) | (EP_TYPE_CONTROL << 3));
+@@ -327,14 +365,31 @@ static void xhci_test_init(XHCITest *x, const char *usb_device)
      qtest_writeq(x->qts, x->input_ctx + 0x48, ep0_ring | 1);
+ }
+ 
+-/* xhci_test_init(), then bring the device to the Addressed state. */
+-static void xhci_test_start(XHCITest *x, const char *usb_device)
++static void xhci_test_init(XHCITest *x, const char *usb_device)
++{
++    xhci_test_init_hc(x, "pc", "qemu-xhci", usb_device);
 +}
 +
 +/* xhci_test_init_hc(), then bring the device to the Addressed state. */
 +static void xhci_test_start_hc(XHCITest *x, const char *machine,
 +                               const char *hc, const char *usb_device)
-+{
+ {
+-    xhci_test_init(x, usb_device);
 +    xhci_test_init_hc(x, machine, hc, usb_device);
      xhci_command(x, x->input_ctx,
                   TRB_TYPE(CR_ADDRESS_DEVICE) | (x->slot << 24));
@@ -21979,7 +22245,7 @@ index add2290bffa..2a160d1b198 100644
  /* Returns the address of the transfer ring. */
  static uint64_t xhci_configure_ep(XHCITest *x, unsigned int epid,
                                    unsigned int type, unsigned int interval,
-@@ -467,6 +524,555 @@ static void test_xhci_isoch_ep_type_mismatch(void)
+@@ -528,6 +583,555 @@ static void test_xhci_isoch_ep_type_mismatch(void)
      xhci_test_end(&x);
  }
  
@@ -22535,7 +22801,7 @@ index add2290bffa..2a160d1b198 100644
  int main(int argc, char **argv)
  {
      int ret;
-@@ -487,6 +1093,18 @@ int main(int argc, char **argv)
+@@ -550,6 +1154,18 @@ int main(int argc, char **argv)
                     test_xhci_intr_mfindex_32bit);
      qtest_add_func("/xhci/pci/isoch/ep-type-mismatch",
                     test_xhci_isoch_ep_type_mismatch);
